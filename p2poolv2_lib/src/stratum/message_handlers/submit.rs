@@ -20,7 +20,8 @@ use crate::stratum::{
 use bitcoin::{block::Header, blockdata::block::Block, hashes::Hash};
 use bitcoindrpc::BitcoindRpcClient;
 use serde_json::json;
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime};
 use tracing::{debug, error, info};
 
 /// Handle the "mining.submit" message
@@ -87,9 +88,9 @@ pub(crate) async fn handle_submit<'a, D: DifficultyAdjusterTrait>(
     };
 
     if job
-        .solo_owner
-        .as_deref()
-        .is_some_and(|owner| owner != session.enonce1_hex)
+        .maybe_solo_owner
+        .as_ref()
+        .is_some_and(|owner| !Arc::ptr_eq(owner, &session.solo_owner))
     {
         return Ok(vec![Message::Response(Response::new_error(
             message.id,
@@ -285,13 +286,15 @@ pub(crate) async fn handle_submit<'a, D: DifficultyAdjusterTrait>(
 
 /// Submit block to bitcoind using the shared RPC client.
 pub async fn submit_block(block: &Block, bitcoindrpc_client: &BitcoindRpcClient) {
-    tracing::info!(
-        "Submitting block to bitcoind: {:?}",
-        block.header.block_hash()
-    );
+    let started = Instant::now();
+    let block_hash = block.header.block_hash();
     match bitcoindrpc_client.submit_block(block).await {
-        Ok(_) => info!("Block submitted successfully"),
-        Err(e) => error!("Failed to submit block: {}", e),
+        Ok(outcome) => {
+            info!(%block_hash, ?outcome, elapsed_ms = started.elapsed().as_millis(), "Bitcoin Core submission result")
+        }
+        Err(_) => {
+            error!(%block_hash, elapsed_ms = started.elapsed().as_millis(), "Bitcoin Core submission unavailable")
+        }
     }
 }
 

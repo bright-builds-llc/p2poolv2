@@ -9,6 +9,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tracing::{debug, error};
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -114,6 +115,31 @@ fn error_from_failed_response(status_code: u16, body: String) -> BitcoindRpcErro
     }
 }
 
+/// A result returned by Core, kept separate from the Stratum share verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Submission {
+    Accepted,
+    Duplicate,
+    Inconclusive,
+    Rejected,
+}
+
+impl Submission {
+    fn parse(result: &serde_json::Value) -> Result<Self, BitcoindRpcError> {
+        match result {
+            serde_json::Value::Null => Ok(Self::Accepted),
+            serde_json::Value::String(reason) => Ok(match reason.as_str() {
+                "duplicate" => Self::Duplicate,
+                "duplicate-inconclusive" | "inconclusive" => Self::Inconclusive,
+                _ => Self::Rejected,
+            }),
+            _ => Err(BitcoindRpcError::ParseError {
+                message: "malformed submitblock result".into(),
+            }),
+        }
+    }
+}
+
 /// Error type for the BitcoindRpcClient
 #[derive(Debug)]
 pub enum BitcoindRpcError {
@@ -189,6 +215,7 @@ pub struct BitcoindRpcClient {
     client: reqwest::Client,
     url: String,
     request_id: Arc<AtomicU64>,
+    submission_timeout: Duration,
 }
 
 impl BitcoindRpcClient {
@@ -213,6 +240,7 @@ impl BitcoindRpcClient {
             client,
             url: url.to_string(),
             request_id: Arc::new(AtomicU64::new(0)),
+            submission_timeout: Duration::from_secs(2),
         })
     }
 
@@ -400,7 +428,22 @@ impl BitcoindRpcClient {
         }
     }
 
-    pub async fn submit_block(&self, block: &bitcoin::Block) -> Result<String, BitcoindRpcError> {
+    /// Bound only the direct block submission call.
+    pub fn with_submission_timeout(mut self, milliseconds: u64) -> Result<Self, BitcoindRpcError> {
+        if !(1..=60_000).contains(&milliseconds) {
+            return Err(BitcoindRpcError::Other(
+                "invalid block submission timeout".into(),
+            ));
+        }
+        self.submission_timeout = Duration::from_millis(milliseconds);
+        Ok(self)
+    }
+
+    /// Submit once. A timeout or RPC failure leaves acceptance unknown.
+    pub async fn submit_block(
+        &self,
+        block: &bitcoin::Block,
+    ) -> Result<Submission, BitcoindRpcError> {
         // Serialize the block to hex string
         let block_hex = serialize_hex(block);
 
@@ -408,8 +451,11 @@ impl BitcoindRpcClient {
         let params = vec![serde_json::Value::String(block_hex)];
 
         // Make the RPC request - submitblock returns null on success, or error string on failure
-        let result: serde_json::Value = self.request("submitblock", params).await?;
-        Ok(result.to_string())
+        let result =
+            tokio::time::timeout(self.submission_timeout, self.request("submitblock", params))
+                .await
+                .map_err(|_| BitcoindRpcError::Other("block submission timed out".into()))??;
+        Submission::parse(&result)
     }
 }
 
@@ -714,6 +760,35 @@ mod tests {
         assert_eq!(decoded_tx, tx);
     }
 
+    #[test]
+    fn invalid_duplicate_is_a_rejection() {
+        assert_eq!(
+            Submission::parse(&serde_json::json!("duplicate-invalid")).expect("Core reason"),
+            Submission::Rejected
+        );
+    }
+
+    #[test]
+    fn prior_acceptance_is_not_a_new_acceptance() {
+        assert_eq!(
+            Submission::parse(&serde_json::json!("duplicate")).expect("Core reason"),
+            Submission::Duplicate
+        );
+    }
+
+    #[test]
+    fn unresolved_duplicate_stays_inconclusive() {
+        assert_eq!(
+            Submission::parse(&serde_json::json!("duplicate-inconclusive")).expect("Core reason"),
+            Submission::Inconclusive
+        );
+    }
+
+    #[test]
+    fn non_string_result_cannot_signal_acceptance() {
+        assert!(Submission::parse(&serde_json::json!(true)).is_err());
+    }
+
     #[tokio::test]
     async fn test_submit_block() {
         let mock_server = MockServer::start().await;
@@ -757,7 +832,7 @@ mod tests {
         let client = BitcoindRpcClient::new(&mock_server.uri(), "p2pool", "p2pool").unwrap();
 
         let result = client.submit_block(&block).await.unwrap();
-        assert_eq!(result, "null"); // Successful submission returns null
+        assert_eq!(result, Submission::Accepted); // Successful submission returns null
     }
 
     #[tokio::test]

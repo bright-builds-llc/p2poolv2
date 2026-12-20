@@ -2,7 +2,7 @@ name: Rust CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "codex/p1-hydrapool-019"]
   pull_request:
     branches: ["main"]
 
@@ -58,6 +58,7 @@ jobs:
         run: cargo nextest run -p p2poolv2_lib -p p2poolv2_tests --features sim
 
   coverage:
+    if: github.ref != 'refs/heads/codex/p1-hydrapool-019'
     name: Code Coverage
     runs-on: ubuntu-latest
     env:

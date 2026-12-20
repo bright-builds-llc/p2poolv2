@@ -39,7 +39,7 @@ impl std::ops::Add<u64> for JobId {
 #[derive(Debug, Clone)]
 pub struct JobDetails {
     pub blocktemplate: Arc<BlockTemplate>,
-    pub solo_owner: Option<String>,
+    pub(crate) maybe_solo_owner: Option<Arc<()>>,
     pub coinbase1: String,
     pub coinbase2: String,
     pub generation_timestamp: u64,
@@ -87,11 +87,11 @@ impl JobTracker {
         template_merkle_branches: Vec<bitcoin::TxMerkleNode>,
         job_id: JobId,
     ) -> JobId {
-        self.job_details.insert(
+        self.publish(
             job_id,
             JobDetails {
                 blocktemplate: block_template,
-                solo_owner: None,
+                maybe_solo_owner: None,
                 coinbase1,
                 coinbase2,
                 generation_timestamp: std::time::SystemTime::now()
@@ -103,9 +103,14 @@ impl JobTracker {
                 template_merkle_branches,
             },
         );
+        job_id
+    }
+
+    /// Publish a complete job, with its owner already bound, after all required checks.
+    pub(crate) fn publish(&self, job_id: JobId, details: JobDetails) {
         self.job_shares
             .insert(job_id, Vec::with_capacity(EXPECTED_SHARES_PER_JOB));
-        job_id
+        self.job_details.insert(job_id, details);
     }
 
     /// Get the next job id, incrementing it atomically
@@ -121,19 +126,6 @@ impl JobTracker {
     /// Get job details by job id
     pub fn get_job(&self, job_id: JobId) -> Option<JobDetails> {
         self.job_details.get(&job_id).map(|r| r.clone())
-    }
-
-    /// Bind a solo job to the connection that will receive it.
-    pub fn bind_solo_owner(&self, job_id: JobId, owner: &str) {
-        if let Some(mut job) = self.job_details.get_mut(&job_id) {
-            job.solo_owner = Some(owner.to_owned());
-        }
-    }
-
-    /// Discard a job withheld by the admission check.
-    pub fn remove_job(&self, job_id: JobId) {
-        self.job_shares.remove(&job_id);
-        self.job_details.remove(&job_id);
     }
 
     /// Current bitcoin network difficulty derived from the latest job's

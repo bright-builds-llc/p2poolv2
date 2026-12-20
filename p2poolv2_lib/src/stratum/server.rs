@@ -17,7 +17,7 @@ use crate::stratum::emission::EmissionSender;
 use crate::stratum::error::Error;
 use crate::stratum::error::StratumErrorCode;
 use crate::stratum::message_handlers::handle_message;
-use crate::stratum::messages::{Request, Response};
+use crate::stratum::messages::{Message, Request, Response};
 use crate::stratum::session::Session;
 use crate::stratum::session_timeout::{self, check_session_timeouts};
 use crate::stratum::work::error::WorkError;
@@ -52,6 +52,9 @@ pub struct StratumServer {
     pub max_connections: Option<u32>,
     pub wait_for_chain_sync: bool,
     pub mode: PoolMode,
+    #[cfg(not(test))]
+    regtest_scaled_difficulty: bool,
+    maybe_submission_timeout_ms: Option<u64>,
     #[cfg(not(test))]
     solo_split: bool,
     #[cfg(not(test))]
@@ -88,6 +91,8 @@ pub struct StratumServerBuilder {
     zmqpubhashblock: Option<String>,
     chain_store_handle: Option<ChainStoreHandle>,
     mode: Option<PoolMode>,
+    regtest_scaled_difficulty: bool,
+    maybe_submission_timeout_ms: Option<u64>,
     solo_split: bool,
     solo_fee_basis_points: u16,
     solo_service: Option<bitcoin::Address>,
@@ -198,16 +203,42 @@ impl StratumServerBuilder {
         self
     }
 
+    /// The CPU rehearsal advertises fractional difficulty for regtest workers.
+    pub fn regtest_scaled_difficulty(mut self, enabled: bool) -> Self {
+        self.regtest_scaled_difficulty = enabled;
+        self
+    }
+
+    /// Bound the direct submitblock call in milliseconds.
+    pub fn block_submission_timeout_ms(mut self, milliseconds: u64) -> Self {
+        self.maybe_submission_timeout_ms = Some(milliseconds);
+        self
+    }
+
     pub fn miner_address(mut self, miner_address: Option<P2PoolAddress>) -> Self {
         self.miner_address = miner_address;
         self
     }
 
     pub async fn build(self) -> Result<StratumServer, Box<dyn std::error::Error + Send + Sync>> {
+        if self.regtest_scaled_difficulty
+            && (self.network != Some(bitcoin::Network::Regtest)
+                || self.ignore_difficulty != Some(true))
+        {
+            return Err("scaled difficulty requires regtest with ignore_difficulty".into());
+        }
+        if self
+            .maybe_submission_timeout_ms
+            .is_some_and(|value| !(1..=60_000).contains(&value))
+        {
+            return Err("block submission timeout outside 1..=60000 milliseconds".into());
+        }
         if self.solo_split
             && (self.mode != Some(PoolMode::Hydrapool)
                 || !self.validate_addresses.unwrap_or(true)
-                || self.solo_fee_basis_points > 10_000
+                || self.solo_fee_basis_points >= 10_000
+                || self.network != Some(bitcoin::Network::Regtest)
+                    && self.ignore_difficulty == Some(true)
                 || self.solo_fee_basis_points > 0 && self.solo_service.is_none())
         {
             return Err("invalid solo split configuration".into());
@@ -237,6 +268,9 @@ impl StratumServerBuilder {
             max_connections: self.max_connections.unwrap_or(None),
             wait_for_chain_sync: self.wait_for_chain_sync.unwrap_or(true),
             mode: self.mode.unwrap_or_default(),
+            #[cfg(not(test))]
+            regtest_scaled_difficulty: self.regtest_scaled_difficulty,
+            maybe_submission_timeout_ms: self.maybe_submission_timeout_ms,
             #[cfg(not(test))]
             solo_split: self.solo_split,
             #[cfg(not(test))]
@@ -303,6 +337,10 @@ impl StratumServer {
             &bitcoinrpc_config.username,
             &bitcoinrpc_config.password,
         )
+        .and_then(|client| match self.maybe_submission_timeout_ms {
+            Some(ms) => client.with_submission_timeout(ms),
+            None => Ok(client),
+        })
         .map_err(|e| -> Box<dyn std::error::Error + Send> {
             Box::new(std::io::Error::other(format!(
                 "Failed to create BitcoindRpcClient: {e}"
@@ -364,6 +402,8 @@ impl StratumServer {
                                         metrics: metrics.clone(),
                                         chain_store_handle: self.chain_store_handle.clone(),
                                         mode: self.mode,
+                                        #[cfg(not(test))]
+                                        regtest_scaled_difficulty: self.regtest_scaled_difficulty,
                                         #[cfg(not(test))]
                                         solo_split: self.solo_split,
                                         #[cfg(not(test))]
@@ -491,6 +531,8 @@ pub(crate) struct StratumContext {
     #[cfg(not(test))]
     pub solo_split: bool,
     #[cfg(not(test))]
+    regtest_scaled_difficulty: bool,
+    #[cfg(not(test))]
     pub solo_fee_basis_points: u16,
     #[cfg(not(test))]
     pub solo_service: Option<bitcoin::Address>,
@@ -540,7 +582,7 @@ async fn notify_for_session(
     ctx: &StratumContext,
     miner: Option<&bitcoin::Address>,
     share_address: Option<&P2PoolAddress>,
-    extranonce1: &str,
+    session: &Session<DifficultyAdjuster>,
     template_rx: &watch::Receiver<Option<Arc<PreparedNotifyParams>>>,
 ) -> Result<String, WorkError> {
     if !ctx.solo_enabled() {
@@ -549,52 +591,39 @@ async fn notify_for_session(
     let miner = miner.ok_or_else(|| WorkError {
         message: "solo miner payout address missing".to_owned(),
     })?;
-    let (notify, job_id) = build_solo_notify_from_prepared(
+    let (notify, job_id, job) = build_solo_notify_from_prepared(
         prepared,
         miner,
         ctx.solo_service(),
         ctx.solo_fee(),
-        extranonce1,
+        &session.solo_owner,
         &ctx.tracker_handle,
     )?;
-    let maybe_job = ctx.tracker_handle.get_job(job_id);
-    let verdict = match maybe_job.as_ref() {
-        Some(job) => match tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            solo_admission::admit(
-                job,
-                extranonce1,
-                miner,
-                ctx.solo_service(),
-                ctx.solo_fee(),
-                &ctx.bitcoindrpc_client,
-            ),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(WorkError {
-                message: "solo proposal timeout".to_owned(),
-            }),
-        },
-        None => Err(WorkError {
-            message: "solo job missing".to_owned(),
-        }),
-    };
-    if let Err(error) = verdict {
-        ctx.tracker_handle.remove_job(job_id);
-        return Err(error);
-    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        solo_admission::admit(
+            &job,
+            &session.enonce1_hex,
+            miner,
+            ctx.solo_service(),
+            ctx.solo_fee(),
+            &ctx.bitcoindrpc_client,
+        ),
+    )
+    .await
+    .map_err(|_| WorkError {
+        message: "solo proposal timeout".to_owned(),
+    })??;
     let current = template_rx.borrow();
     if current
         .as_ref()
         .is_none_or(|current| !Arc::ptr_eq(current, prepared))
     {
-        ctx.tracker_handle.remove_job(job_id);
         return Err(WorkError {
             message: "solo template changed before release".to_owned(),
         });
     }
+    ctx.tracker_handle.publish(job_id, job);
     Ok(notify)
 }
 
@@ -668,7 +697,7 @@ where
                         commitment_address
                     },
                     share_address,
-                    &session.enonce1_hex,
+                    session,
                     &template_rx,
                 )
                 .await
@@ -720,7 +749,7 @@ where
                     } else {
                         (session.parsed_address.as_ref(), session.miner_address.as_ref())
                     };
-                    match notify_for_session(&prepared, &ctx, if ctx.solo_enabled() { session.parsed_address.as_ref() } else { commitment_address }, share_address, &session.enonce1_hex, &template_rx).await {
+                    match notify_for_session(&prepared, &ctx, if ctx.solo_enabled() { session.parsed_address.as_ref() } else { commitment_address }, share_address, session, &template_rx).await {
                         Ok(notify_json) => {
                             debug!("Tx {addr} notify for new template {notify_json:?}");
                             if let Err(e) = writer.write_all(format!("{notify_json}\n").as_bytes()).await {
@@ -789,6 +818,20 @@ where
     Ok(())
 }
 
+fn encode_response(response: &Message<'_>, scaled: bool) -> Result<String, serde_json::Error> {
+    if scaled && let Message::SetDifficulty(notification) = response {
+        let params = notification
+            .params
+            .iter()
+            .map(|value| *value as f64 / 10_000_000_000.0)
+            .collect::<Vec<_>>();
+        return serde_json::to_string(
+            &serde_json::json!({"method":notification.method,"params":params}),
+        );
+    }
+    serde_json::to_string(response)
+}
+
 async fn process_incoming_message<W, D>(
     line: &str,
     writer: &mut W,
@@ -802,12 +845,16 @@ where
 {
     match serde_json::from_str::<Request>(line) {
         Ok(message) => {
+            #[cfg(not(test))]
+            let scaled = ctx.regtest_scaled_difficulty;
+            #[cfg(test)]
+            let scaled = false;
             let responses = handle_message(message, session, ctx).await;
 
             if let Ok(responses) = responses {
                 // Send the response back to the client
                 for response in responses {
-                    let response_json = match serde_json::to_string(&response) {
+                    let response_json = match encode_response(&response, scaled) {
                         Ok(json) => json,
                         Err(e) => {
                             error!("Failed to serialize response for {}: {}", addr, e);
@@ -849,7 +896,7 @@ where
 #[cfg(test)]
 mod stratum_server_tests {
     use super::*;
-    use crate::stratum::messages::SimpleRequest;
+    use crate::stratum::messages::{SetDifficultyNotification, SimpleRequest};
     use crate::stratum::server;
     use crate::stratum::work::tracker::start_tracker_actor;
     use crate::test_utils::make_test_share_address;
@@ -860,6 +907,24 @@ mod stratum_server_tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn scaling_is_limited_to_explicitly_enabled_rehearsals() {
+        // Arrange
+        let response = Message::SetDifficulty(SetDifficultyNotification::new(1));
+        // Act
+        let normal = encode_response(&response, false).expect("integer difficulty");
+        let scaled = encode_response(&response, true).expect("scaled difficulty");
+        // Assert
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&normal).expect("valid JSON")["params"][0],
+            1
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&scaled).expect("valid JSON")["params"][0],
+            1e-10
+        );
+    }
 
     #[tokio::test]
     async fn test_create_and_start_server() {

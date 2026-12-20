@@ -117,6 +117,12 @@ pub struct StratumConfig<State = Raw> {
     /// Build a separate solo coinbase for each authorized miner.
     #[serde(default)]
     pub solo_split: bool,
+    /// Advertise CPU-scale difficulty on isolated regtest only.
+    #[serde(default)]
+    pub regtest_scaled_difficulty: bool,
+    /// Maximum time to wait for the direct Bitcoin Core submission result.
+    #[serde(default = "default_submission_timeout_ms")]
+    pub block_submission_timeout_ms: u64,
     /// The ZMQ publisher address for block hashes
     pub zmqpubhashblock: String,
     /// The bitcoin address to use for first jobs when there are no shares (string in Raw state)
@@ -169,6 +175,10 @@ pub struct StratumConfig<State = Raw> {
     #[serde(skip)]
     #[serde(default)]
     _state: PhantomData<State>,
+}
+
+fn default_submission_timeout_ms() -> u64 {
+    2_000
 }
 
 impl StratumConfig<Raw> {
@@ -226,11 +236,24 @@ impl StratumConfig<Raw> {
             self.validate_share_chain_donation_and_fee()?;
         }
 
+        if !(1..=60_000).contains(&self.block_submission_timeout_ms) {
+            return Err(ConfigError {
+                message: "block submission timeout must be in 1..=60000 milliseconds".into(),
+            });
+        }
+        if self.regtest_scaled_difficulty
+            && (self.chain != Chain::Regtest || self.ignore_difficulty != Some(true))
+        {
+            return Err(ConfigError {
+                message: "scaled difficulty requires regtest with ignore_difficulty".into(),
+            });
+        }
         if self.solo_split
             && (self.mode != PoolMode::Hydrapool
                 || self.donation.is_some()
                 || self.donation_address.is_some()
-                || self.fee.unwrap_or_default() > 10_000
+                || self.fee.unwrap_or_default() >= 10_000
+                || self.chain != Chain::Regtest && self.ignore_difficulty == Some(true)
                 || self.fee.unwrap_or_default() > 0 && self.fee_address.is_none())
         {
             return Err(ConfigError {
@@ -302,6 +325,8 @@ impl StratumConfig<Raw> {
             maximum_difficulty: self.maximum_difficulty,
             solo_address: self.solo_address,
             solo_split: self.solo_split,
+            regtest_scaled_difficulty: self.regtest_scaled_difficulty,
+            block_submission_timeout_ms: self.block_submission_timeout_ms,
             zmqpubhashblock: self.zmqpubhashblock,
             bootstrap_address: self.bootstrap_address,
             donation_address: self.donation_address,
@@ -374,6 +399,8 @@ impl StratumConfig<Raw> {
             maximum_difficulty: Some(1000),
             solo_address: None,
             solo_split: false,
+            regtest_scaled_difficulty: false,
+            block_submission_timeout_ms: default_submission_timeout_ms(),
             zmqpubhashblock: "tcp://127.0.0.1:28332".to_string(),
             bootstrap_address: "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string(),
             donation_address: None,
@@ -1365,6 +1392,23 @@ mod tests {
                 .unwrap_err()
                 .message
                 .contains("donation_address and donation")
+        );
+    }
+
+    #[test]
+    fn scaled_wire_difficulty_refuses_a_non_regtest_chain() {
+        // Arrange
+        let mut settings = StratumConfig::new_for_test_default();
+        settings.regtest_scaled_difficulty = true;
+        settings.ignore_difficulty = Some(true);
+        // Act
+        let result = settings.parse();
+        // Assert
+        assert!(
+            result
+                .expect_err("unsafe settings")
+                .message
+                .contains("scaled difficulty")
         );
     }
 

@@ -13,9 +13,9 @@ pub(crate) fn outputs(
     service: Option<&Address>,
     fee_basis_points: u16,
 ) -> Result<Vec<OutputPair>, WorkError> {
-    if fee_basis_points > 10_000 {
+    if fee_basis_points >= 10_000 {
         return Err(WorkError {
-            message: "solo fee exceeds 10000 basis points".to_owned(),
+            message: "solo fee must be below 10000 basis points".to_owned(),
         });
     }
     let service_sats = u64::try_from(

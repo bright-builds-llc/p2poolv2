@@ -9,6 +9,7 @@ use crate::{
 };
 use bitcoin::Address;
 use bitcoin::secp256k1::rand::{self, Rng};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// Use 4 byte extranonce1
@@ -22,6 +23,8 @@ pub const EXTRANONCE2_SIZE: usize = 8;
 pub struct Session<D: DifficultyAdjusterTrait> {
     /// Unique session ID
     pub id: String,
+    /// Connection identity survives neither reconnects nor extranonce reuse.
+    pub(crate) solo_owner: Arc<()>,
     /// extranonce1 in le. Sent to the miner, computed from the session ID
     pub enonce1: u32,
     /// Extranonce1 in le, as a hex string. Sent to miner.
@@ -80,6 +83,7 @@ impl<D: DifficultyAdjusterTrait> Session<D> {
         let now = SystemTimeProvider.now();
         Self {
             id: hex::encode(id.to_be_bytes()),
+            solo_owner: Arc::new(()),
             enonce1,
             enonce1_hex: hex::encode(enonce1.to_le_bytes()),
             subscribed: false,

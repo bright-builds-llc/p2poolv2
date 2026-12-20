@@ -9,7 +9,7 @@ use super::coinbase::{
 };
 use super::error::WorkError;
 use super::gbt::build_merkle_branches_for_template;
-use super::tracker::JobTracker;
+use super::tracker::{JobDetails, JobId, JobTracker};
 use crate::accounting::OutputPair;
 use crate::address::Address as P2PoolAddress;
 use crate::shares::share_commitment::{
@@ -512,14 +512,15 @@ pub(crate) fn build_notify_from_prepared(
     miner_address: Option<&P2PoolAddress>,
     tracker_handle: &JobTracker,
 ) -> Result<String, WorkError> {
-    build_notify_with_owner(
+    let (notify, job_id, details) = build_notify_with_owner(
         prepared,
         miner_bitcoin_address,
         miner_address,
         tracker_handle,
         None,
-    )
-    .map(|(notify, _)| notify)
+    )?;
+    tracker_handle.publish(job_id, details);
+    Ok(notify)
 }
 
 /// Construct one miner's direct payout job and bind it to the connection.
@@ -528,9 +529,9 @@ pub(crate) fn build_solo_notify_from_prepared(
     miner: &Address,
     service: Option<&Address>,
     fee_basis_points: u16,
-    owner: &str,
+    owner: &Arc<()>,
     tracker_handle: &JobTracker,
-) -> Result<(String, super::tracker::JobId), WorkError> {
+) -> Result<(String, JobId, JobDetails), WorkError> {
     let owned = prepared.for_solo_miner(miner, service, fee_basis_points)?;
     build_notify_with_owner(&owned, Some(miner), None, tracker_handle, Some(owner))
 }
@@ -540,8 +541,8 @@ fn build_notify_with_owner(
     miner_bitcoin_address: Option<&Address>,
     miner_address: Option<&P2PoolAddress>,
     tracker_handle: &JobTracker,
-    maybe_owner: Option<&str>,
-) -> Result<(String, super::tracker::JobId), WorkError> {
+    maybe_owner: Option<&Arc<()>>,
+) -> Result<(String, JobId, JobDetails), WorkError> {
     let fresh_time = SystemTimeProvider.seconds_since_epoch() as u32;
 
     let nsecs = get_timestamp_bytes(&SystemTimeProvider);
@@ -599,21 +600,17 @@ fn build_notify_with_owner(
         &coinbase2,
     );
 
-    // Insert job into tracker
-    tracker_handle.insert_job(
-        Arc::clone(&prepared.template),
-        prepared.coinbase1.clone(),
+    let details = JobDetails {
+        blocktemplate: Arc::clone(&prepared.template),
+        maybe_solo_owner: maybe_owner.cloned(),
+        coinbase1: prepared.coinbase1.clone(),
         coinbase2,
+        generation_timestamp: u64::from(fresh_time),
         share_commitment,
-        nsecs,
-        prepared.merkle_branches.clone(),
-        job_id,
-    );
-    if let Some(owner) = maybe_owner {
-        tracker_handle.bind_solo_owner(job_id, owner);
-    }
-
-    Ok((notify_json, job_id))
+        coinbase_nsecs: nsecs,
+        template_merkle_branches: prepared.merkle_branches.clone(),
+    };
+    Ok((notify_json, job_id, details))
 }
 
 #[cfg(test)]
@@ -654,6 +651,30 @@ mod tests {
         let output_distribution = test_output_distribution(&template);
         PreparedNotifyParamsBuilder::new(template, output_distribution, b"test_pool", clean_jobs)
             .bits(CompactTarget::from_consensus(0x1d00ffff))
+    }
+
+    #[test]
+    fn solo_candidate_stays_private_before_admission() {
+        // Arrange
+        let template = Arc::new(test_template());
+        let prepared = test_notify_params_builder(template, false)
+            .build()
+            .expect("fixture template");
+        let tracker = JobTracker::new();
+        let owner = Arc::new(());
+        // Act
+        let (_, id, job) =
+            build_solo_notify_from_prepared(&prepared, &test_address(), None, 0, &owner, &tracker)
+                .expect("solo candidate");
+        // Assert
+        assert!(tracker.get_job(id).is_none());
+        assert!(
+            job.maybe_solo_owner
+                .as_ref()
+                .is_some_and(|bound| Arc::ptr_eq(bound, &owner))
+        );
+        tracker.publish(id, job);
+        assert!(tracker.get_job(id).is_some());
     }
 
     #[test]

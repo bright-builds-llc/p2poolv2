@@ -8,7 +8,7 @@ use crate::stratum::message_handlers::submit::build_full_block;
 
 use super::error::WorkError;
 use super::gbt::compute_merkle_root_from_branches;
-use super::solo::outputs;
+
 use super::tracker::JobDetails;
 
 /// Validate the actual job's payout and exact block before releasing it.
@@ -101,20 +101,56 @@ fn validate_payout_outputs(
     service: Option<&Address>,
     fee_basis_points: u16,
 ) -> Result<(), WorkError> {
-    let expected = outputs(reward_sats, miner, service, fee_basis_points)?;
+    let paying = if fee_basis_points == 0 { 1 } else { 2 };
     let extra_count = 2 + usize::from(witness_script.is_some());
-    if actual.len() != expected.len() + extra_count {
+    if actual.len() != paying + extra_count || fee_basis_points >= 10_000 || reward_sats == 0 {
         return Err(reward_mismatch());
     }
-    for (actual, payout) in actual.iter().zip(&expected) {
-        if actual.script_pubkey != payout.address.script_pubkey() || actual.value != payout.amount {
+    let miner_sats = actual[0].value.to_sat();
+    if actual[0].script_pubkey != miner.script_pubkey() || miner_sats == 0 {
+        return Err(reward_mismatch());
+    }
+
+    // Check the floor inequality directly on serialized amounts, independently of construction.
+    let service_sats = if fee_basis_points > 0 {
+        let service = service.ok_or_else(reward_mismatch)?;
+        let paid = actual[1].value.to_sat();
+        let expected = u128::from(reward_sats) * u128::from(fee_basis_points);
+        let lower = u128::from(paid) * 10_000;
+        if paid == 0
+            || expected < lower
+            || expected >= lower + 10_000
+            || service == miner
+            || actual[1].script_pubkey != service.script_pubkey()
+        {
             return Err(reward_mismatch());
         }
+        paid
+    } else {
+        0
+    };
+    if miner_sats.checked_add(service_sats) != Some(reward_sats) {
+        return Err(reward_mismatch());
     }
-    let extras = &actual[expected.len()..];
+    let extras = &actual[paying..];
     if extras
         .iter()
         .any(|item| item.value.to_sat() != 0 || !item.script_pubkey.is_op_return())
+    {
+        return Err(reward_mismatch());
+    }
+    let [.., padding, commitment] = extras else {
+        return Err(reward_mismatch());
+    };
+    let [0x6a, length, bytes @ ..] = padding.script_pubkey.as_bytes() else {
+        return Err(reward_mismatch());
+    };
+    let script = commitment.script_pubkey.as_bytes();
+    if bytes.len() != usize::from(*length)
+        || bytes.len() >= 64
+        || bytes.iter().any(|byte| *byte != 0)
+        || script.len() != 34
+        || !script.starts_with(&[0x6a, 0x20])
     {
         return Err(reward_mismatch());
     }
@@ -136,6 +172,7 @@ fn reward_mismatch() -> WorkError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stratum::work::solo::outputs;
     use bitcoin::opcodes::all::OP_RETURN;
 
     #[test]
