@@ -624,6 +624,7 @@ async fn notify_for_session(
         });
     }
     ctx.tracker_handle.publish(job_id, job);
+    info!(job_id = job_id.0, "Job admission completed");
     Ok(notify)
 }
 
@@ -713,7 +714,7 @@ where
                         }
                     }
                     Err(e) => {
-                        error!("Failed to build first notify for {addr}: {e}");
+                        error!("Job admission failed: first notify: {e}");
                     }
                 }
             }
@@ -758,7 +759,7 @@ where
                             }
                         }
                         Err(e) => {
-                            error!("Failed to build notify for {addr}: {e}");
+                            error!("Job admission failed: replacement notify: {e}");
                         }
                     }
                 }
