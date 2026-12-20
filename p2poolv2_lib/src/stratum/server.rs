@@ -20,7 +20,11 @@ use crate::stratum::message_handlers::handle_message;
 use crate::stratum::messages::{Request, Response};
 use crate::stratum::session::Session;
 use crate::stratum::session_timeout::{self, check_session_timeouts};
-use crate::stratum::work::prepared_notify::{PreparedNotifyParams, build_notify_from_prepared};
+use crate::stratum::work::error::WorkError;
+use crate::stratum::work::prepared_notify::{
+    PreparedNotifyParams, build_notify_from_prepared, build_solo_notify_from_prepared,
+};
+use crate::stratum::work::solo_admission;
 use crate::stratum::work::tracker::JobTracker;
 use crate::utils::time_provider::{SystemTimeProvider, TimeProvider};
 use bitcoindrpc::{BitcoinRpcConfig, BitcoindRpcClient};
@@ -48,6 +52,12 @@ pub struct StratumServer {
     pub max_connections: Option<u32>,
     pub wait_for_chain_sync: bool,
     pub mode: PoolMode,
+    #[cfg(not(test))]
+    solo_split: bool,
+    #[cfg(not(test))]
+    solo_fee_basis_points: u16,
+    #[cfg(not(test))]
+    solo_service: Option<bitcoin::Address>,
     /// Pool wide share chain address from `[stratum] miner_address`, if set.
     pub miner_address: Option<P2PoolAddress>,
     shutdown_rx: oneshot::Receiver<()>,
@@ -78,6 +88,9 @@ pub struct StratumServerBuilder {
     zmqpubhashblock: Option<String>,
     chain_store_handle: Option<ChainStoreHandle>,
     mode: Option<PoolMode>,
+    solo_split: bool,
+    solo_fee_basis_points: u16,
+    solo_service: Option<bitcoin::Address>,
     miner_address: Option<P2PoolAddress>,
 }
 
@@ -172,12 +185,33 @@ impl StratumServerBuilder {
         self
     }
 
+    /// Set direct solo payouts for the authorized miner and service.
+    pub fn solo_split(
+        mut self,
+        enabled: bool,
+        fee_basis_points: u16,
+        service: Option<bitcoin::Address>,
+    ) -> Self {
+        self.solo_split = enabled;
+        self.solo_fee_basis_points = fee_basis_points;
+        self.solo_service = service;
+        self
+    }
+
     pub fn miner_address(mut self, miner_address: Option<P2PoolAddress>) -> Self {
         self.miner_address = miner_address;
         self
     }
 
     pub async fn build(self) -> Result<StratumServer, Box<dyn std::error::Error + Send + Sync>> {
+        if self.solo_split
+            && (self.mode != Some(PoolMode::Hydrapool)
+                || !self.validate_addresses.unwrap_or(true)
+                || self.solo_fee_basis_points > 10_000
+                || self.solo_fee_basis_points > 0 && self.solo_service.is_none())
+        {
+            return Err("invalid solo split configuration".into());
+        }
         Ok(StratumServer {
             hostname: self.hostname.ok_or("hostname is required")?,
             port: self.port.ok_or("port is required")?,
@@ -203,6 +237,12 @@ impl StratumServerBuilder {
             max_connections: self.max_connections.unwrap_or(None),
             wait_for_chain_sync: self.wait_for_chain_sync.unwrap_or(true),
             mode: self.mode.unwrap_or_default(),
+            #[cfg(not(test))]
+            solo_split: self.solo_split,
+            #[cfg(not(test))]
+            solo_fee_basis_points: self.solo_fee_basis_points,
+            #[cfg(not(test))]
+            solo_service: self.solo_service,
             miner_address: self.miner_address,
             chain_store_handle: self
                 .chain_store_handle
@@ -324,6 +364,12 @@ impl StratumServer {
                                         metrics: metrics.clone(),
                                         chain_store_handle: self.chain_store_handle.clone(),
                                         mode: self.mode,
+                                        #[cfg(not(test))]
+                                        solo_split: self.solo_split,
+                                        #[cfg(not(test))]
+                                        solo_fee_basis_points: self.solo_fee_basis_points,
+                                        #[cfg(not(test))]
+                                        solo_service: self.solo_service.clone(),
                                         miner_address: self.miner_address,
                                     };
                                     accept_connection(
@@ -442,10 +488,114 @@ pub(crate) struct StratumContext {
     pub metrics: metrics::MetricsHandle,
     pub chain_store_handle: ChainStoreHandle,
     pub mode: PoolMode,
+    #[cfg(not(test))]
+    pub solo_split: bool,
+    #[cfg(not(test))]
+    pub solo_fee_basis_points: u16,
+    #[cfg(not(test))]
+    pub solo_service: Option<bitcoin::Address>,
     /// Pool wide share chain address from `[stratum] miner_address`, when the
     /// operator configured one. Every share then carries it as its miner
     /// address, and a miner sending a different `p2p=` is rejected at authorize.
     pub miner_address: Option<P2PoolAddress>,
+}
+
+impl StratumContext {
+    fn solo_enabled(&self) -> bool {
+        #[cfg(not(test))]
+        {
+            self.solo_split
+        }
+        #[cfg(test)]
+        {
+            false
+        }
+    }
+
+    fn solo_fee(&self) -> u16 {
+        #[cfg(not(test))]
+        {
+            self.solo_fee_basis_points
+        }
+        #[cfg(test)]
+        {
+            0
+        }
+    }
+
+    fn solo_service(&self) -> Option<&bitcoin::Address> {
+        #[cfg(not(test))]
+        {
+            self.solo_service.as_ref()
+        }
+        #[cfg(test)]
+        {
+            None
+        }
+    }
+}
+
+async fn notify_for_session(
+    prepared: &Arc<PreparedNotifyParams>,
+    ctx: &StratumContext,
+    miner: Option<&bitcoin::Address>,
+    share_address: Option<&P2PoolAddress>,
+    extranonce1: &str,
+    template_rx: &watch::Receiver<Option<Arc<PreparedNotifyParams>>>,
+) -> Result<String, WorkError> {
+    if !ctx.solo_enabled() {
+        return build_notify_from_prepared(prepared, miner, share_address, &ctx.tracker_handle);
+    }
+    let miner = miner.ok_or_else(|| WorkError {
+        message: "solo miner payout address missing".to_owned(),
+    })?;
+    let (notify, job_id) = build_solo_notify_from_prepared(
+        prepared,
+        miner,
+        ctx.solo_service(),
+        ctx.solo_fee(),
+        extranonce1,
+        &ctx.tracker_handle,
+    )?;
+    let maybe_job = ctx.tracker_handle.get_job(job_id);
+    let verdict = match maybe_job.as_ref() {
+        Some(job) => match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            solo_admission::admit(
+                job,
+                extranonce1,
+                miner,
+                ctx.solo_service(),
+                ctx.solo_fee(),
+                &ctx.bitcoindrpc_client,
+            ),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(WorkError {
+                message: "solo proposal timeout".to_owned(),
+            }),
+        },
+        None => Err(WorkError {
+            message: "solo job missing".to_owned(),
+        }),
+    };
+    if let Err(error) = verdict {
+        ctx.tracker_handle.remove_job(job_id);
+        return Err(error);
+    }
+    let current = template_rx.borrow();
+    if current
+        .as_ref()
+        .is_none_or(|current| !Arc::ptr_eq(current, prepared))
+    {
+        ctx.tracker_handle.remove_job(job_id);
+        return Err(WorkError {
+            message: "solo template changed before release".to_owned(),
+        });
+    }
+    Ok(notify)
 }
 
 /// Handles a single connection to the Stratum server.  This function
@@ -509,12 +659,20 @@ where
                         session.miner_address.as_ref(),
                     )
                 };
-                match build_notify_from_prepared(
+                match notify_for_session(
                     &prepared,
-                    commitment_address,
+                    &ctx,
+                    if ctx.solo_enabled() {
+                        session.parsed_address.as_ref()
+                    } else {
+                        commitment_address
+                    },
                     share_address,
-                    &ctx.tracker_handle,
-                ) {
+                    &session.enonce1_hex,
+                    &template_rx,
+                )
+                .await
+                {
                     Ok(notify_json) => {
                         debug!("Tx {addr} first notify after authorize {notify_json:?}");
                         if let Err(e) = writer
@@ -562,7 +720,7 @@ where
                     } else {
                         (session.parsed_address.as_ref(), session.miner_address.as_ref())
                     };
-                    match build_notify_from_prepared(&prepared, commitment_address, share_address, &ctx.tracker_handle) {
+                    match notify_for_session(&prepared, &ctx, if ctx.solo_enabled() { session.parsed_address.as_ref() } else { commitment_address }, share_address, &session.enonce1_hex, &template_rx).await {
                         Ok(notify_json) => {
                             debug!("Tx {addr} notify for new template {notify_json:?}");
                             if let Err(e) = writer.write_all(format!("{notify_json}\n").as_bytes()).await {

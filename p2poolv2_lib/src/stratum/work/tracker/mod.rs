@@ -39,6 +39,7 @@ impl std::ops::Add<u64> for JobId {
 #[derive(Debug, Clone)]
 pub struct JobDetails {
     pub blocktemplate: Arc<BlockTemplate>,
+    pub solo_owner: Option<String>,
     pub coinbase1: String,
     pub coinbase2: String,
     pub generation_timestamp: u64,
@@ -90,6 +91,7 @@ impl JobTracker {
             job_id,
             JobDetails {
                 blocktemplate: block_template,
+                solo_owner: None,
                 coinbase1,
                 coinbase2,
                 generation_timestamp: std::time::SystemTime::now()
@@ -119,6 +121,19 @@ impl JobTracker {
     /// Get job details by job id
     pub fn get_job(&self, job_id: JobId) -> Option<JobDetails> {
         self.job_details.get(&job_id).map(|r| r.clone())
+    }
+
+    /// Bind a solo job to the connection that will receive it.
+    pub fn bind_solo_owner(&self, job_id: JobId, owner: &str) {
+        if let Some(mut job) = self.job_details.get_mut(&job_id) {
+            job.solo_owner = Some(owner.to_owned());
+        }
+    }
+
+    /// Discard a job withheld by the admission check.
+    pub fn remove_job(&self, job_id: JobId) {
+        self.job_shares.remove(&job_id);
+        self.job_details.remove(&job_id);
     }
 
     /// Current bitcoin network difficulty derived from the latest job's

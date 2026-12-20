@@ -86,6 +86,17 @@ pub(crate) async fn handle_submit<'a, D: DifficultyAdjusterTrait>(
         }
     };
 
+    if job
+        .solo_owner
+        .as_deref()
+        .is_some_and(|owner| owner != session.enonce1_hex)
+    {
+        return Ok(vec![Message::Response(Response::new_error(
+            message.id,
+            StratumErrorCode::JobNotFound,
+        ))]);
+    }
+
     let current_difficulty = session.difficulty_adjuster.get_current_difficulty();
 
     // version mask from the session - we ignore different version mask sent in a submit message
@@ -289,9 +300,13 @@ pub async fn submit_block(block: &Block, bitcoindrpc_client: &BitcoindRpcClient)
 /// in non-sim builds; the sim statistical block-find under `sim`).
 pub(crate) fn build_full_block(
     header: Header,
-    coinbase: bitcoin::Transaction,
+    mut coinbase: bitcoin::Transaction,
     blocktemplate: &BlockTemplate,
 ) -> Block {
+    crate::stratum::work::coinbase::restore_witness_reserved_value(
+        &mut coinbase,
+        blocktemplate.default_witness_commitment.is_some(),
+    );
     let mut all_transactions = Vec::with_capacity(blocktemplate.transactions.len() + 1);
     all_transactions.push(coinbase);
     all_transactions.extend(blocktemplate.decode_transactions());

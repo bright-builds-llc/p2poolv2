@@ -114,6 +114,9 @@ pub struct StratumConfig<State = Raw> {
     pub maximum_difficulty: Option<u64>,
     /// The address for solo mining payouts
     pub solo_address: Option<String>,
+    /// Build a separate solo coinbase for each authorized miner.
+    #[serde(default)]
+    pub solo_split: bool,
     /// The ZMQ publisher address for block hashes
     pub zmqpubhashblock: String,
     /// The bitcoin address to use for first jobs when there are no shares (string in Raw state)
@@ -223,6 +226,18 @@ impl StratumConfig<Raw> {
             self.validate_share_chain_donation_and_fee()?;
         }
 
+        if self.solo_split
+            && (self.mode != PoolMode::Hydrapool
+                || self.donation.is_some()
+                || self.donation_address.is_some()
+                || self.fee.unwrap_or_default() > 10_000
+                || self.fee.unwrap_or_default() > 0 && self.fee_address.is_none())
+        {
+            return Err(ConfigError {
+                message: "solo_split requires Hydrapool, no donation and a valid service fee"
+                    .to_string(),
+            });
+        }
         if self.donation_address.is_some() != self.donation.is_some() {
             return Err(ConfigError {
                 message: "donation_address and donation must both be set or both be unset"
@@ -286,6 +301,7 @@ impl StratumConfig<Raw> {
             minimum_difficulty: self.minimum_difficulty,
             maximum_difficulty: self.maximum_difficulty,
             solo_address: self.solo_address,
+            solo_split: self.solo_split,
             zmqpubhashblock: self.zmqpubhashblock,
             bootstrap_address: self.bootstrap_address,
             donation_address: self.donation_address,
@@ -357,6 +373,7 @@ impl StratumConfig<Raw> {
             minimum_difficulty: 1,
             maximum_difficulty: Some(1000),
             solo_address: None,
+            solo_split: false,
             zmqpubhashblock: "tcp://127.0.0.1:28332".to_string(),
             bootstrap_address: "tb1qyazxde6558qj6z3d9np5e6msmrspwpf6k0qggk".to_string(),
             donation_address: None,

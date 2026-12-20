@@ -10,4 +10,6 @@ pub(crate) mod error;
 pub mod gbt;
 pub mod notify;
 pub mod prepared_notify;
+pub(crate) mod solo;
+pub(crate) mod solo_admission;
 pub mod tracker;

@@ -139,12 +139,41 @@ pub struct PreparedNotifyParams {
     coinbase2_middle: String,
     /// Coinbase2 hex after the commitment hash bytes: the locktime.
     coinbase2_locktime: String,
+    pool_signature: Vec<u8>,
+    clean_jobs: bool,
     /// Merkle branches for the template transactions (excluding coinbase).
     /// Passed through to JobDetails so validators can verify the bitcoin merkle root.
     merkle_branches: Vec<bitcoin::TxMerkleNode>,
 }
 
 impl PreparedNotifyParams {
+    /// Rebuild the coinbase and JSON lengths for this miner's payout script.
+    pub(crate) fn for_solo_miner(
+        &self,
+        miner: &Address,
+        service: Option<&Address>,
+        fee_basis_points: u16,
+    ) -> Result<Self, WorkError> {
+        let outputs = super::solo::outputs(
+            self.template.coinbasevalue,
+            miner,
+            service,
+            fee_basis_points,
+        )?;
+        PreparedNotifyParamsBuilder::new(
+            Arc::clone(&self.template),
+            outputs,
+            &self.pool_signature,
+            self.clean_jobs,
+        )
+        .prev_share_blockhash(self.prev_share_blockhash)
+        .uncles(self.uncles.clone())
+        .bits(self.bits)
+        .fee_address(service.cloned())
+        .fee(Some(fee_basis_points))
+        .build()
+    }
+
     /// The ASERT-computed pool target for shares built on these params.
     pub fn bits(&self) -> bitcoin::CompactTarget {
         self.bits
@@ -412,6 +441,8 @@ impl PreparedNotifyParamsBuilder {
             coinbase1,
             coinbase2_middle,
             coinbase2_locktime,
+            pool_signature: self.pool_signature,
+            clean_jobs: self.clean_jobs,
             merkle_branches: merkle_branches_raw
                 .into_iter()
                 .map(bitcoin::TxMerkleNode::from_raw_hash)
@@ -481,6 +512,36 @@ pub(crate) fn build_notify_from_prepared(
     miner_address: Option<&P2PoolAddress>,
     tracker_handle: &JobTracker,
 ) -> Result<String, WorkError> {
+    build_notify_with_owner(
+        prepared,
+        miner_bitcoin_address,
+        miner_address,
+        tracker_handle,
+        None,
+    )
+    .map(|(notify, _)| notify)
+}
+
+/// Construct one miner's direct payout job and bind it to the connection.
+pub(crate) fn build_solo_notify_from_prepared(
+    prepared: &PreparedNotifyParams,
+    miner: &Address,
+    service: Option<&Address>,
+    fee_basis_points: u16,
+    owner: &str,
+    tracker_handle: &JobTracker,
+) -> Result<(String, super::tracker::JobId), WorkError> {
+    let owned = prepared.for_solo_miner(miner, service, fee_basis_points)?;
+    build_notify_with_owner(&owned, Some(miner), None, tracker_handle, Some(owner))
+}
+
+fn build_notify_with_owner(
+    prepared: &PreparedNotifyParams,
+    miner_bitcoin_address: Option<&Address>,
+    miner_address: Option<&P2PoolAddress>,
+    tracker_handle: &JobTracker,
+    maybe_owner: Option<&str>,
+) -> Result<(String, super::tracker::JobId), WorkError> {
     let fresh_time = SystemTimeProvider.seconds_since_epoch() as u32;
 
     let nsecs = get_timestamp_bytes(&SystemTimeProvider);
@@ -548,8 +609,11 @@ pub(crate) fn build_notify_from_prepared(
         prepared.merkle_branches.clone(),
         job_id,
     );
+    if let Some(owner) = maybe_owner {
+        tracker_handle.bind_solo_owner(job_id, owner);
+    }
 
-    Ok(notify_json)
+    Ok((notify_json, job_id))
 }
 
 #[cfg(test)]

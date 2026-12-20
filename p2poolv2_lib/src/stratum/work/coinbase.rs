@@ -266,6 +266,13 @@ pub(crate) fn build_bitcoin_coinbase_transaction(
     Ok(coinbase_tx)
 }
 
+/// Restore the BIP141 reserved value when assembling a full block from a Stratum job.
+pub(crate) fn restore_witness_reserved_value(coinbase: &mut Transaction, enabled: bool) {
+    if enabled && let Some(input) = coinbase.input.first_mut() {
+        input.witness = bitcoin::Witness::from_slice(&[[0_u8; 32]]);
+    }
+}
+
 /// Splits the coinbase transaction into two parts: coinbase1 and coinbase2, separated by our
 /// extranonce2 separator.
 #[allow(dead_code)]

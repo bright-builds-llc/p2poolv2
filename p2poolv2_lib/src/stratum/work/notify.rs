@@ -43,6 +43,13 @@ fn build_output_distribution(
 ) -> Result<Vec<OutputPair>, WorkError> {
     let total_amount = bitcoin::Amount::from_sat(template.coinbasevalue);
 
+    if context.config.solo_split {
+        return Ok(vec![OutputPair {
+            address: context.config.bootstrap_address().clone(),
+            amount: total_amount,
+        }]);
+    }
+
     let compact_target = bitcoin::pow::CompactTarget::from_unprefixed_hex(&template.bits).unwrap();
     let bitcoin_difficulty =
         bitcoin::Target::from_compact(compact_target).difficulty(context.config.network());
